@@ -1,0 +1,643 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..a983ffe
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,13 @@
++.git
++.gitignore
++.env
++.env.*
++__pycache__/
++*.pyc
++venv/
++.venv/
++deploy/
++docker-compose*.yml
++README.md
++DEPLOYMENT.md
++*.md
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..6faf87d
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,25 @@
++# Copy to .env and fill in. NEVER commit .env.
++
++# Generate with:  openssl rand -hex 32
++SECRET_KEY=
++
++# AWS region where ALL resources (DynamoDB, S3, Cognito) live
++COGNITO_REGION=us-east-1
++AWS_DEFAULT_REGION=us-east-1
++
++# Printed by deploy/03_cognito.sh
++COGNITO_USER_POOL_ID=
++COGNITO_APP_CLIENT_ID=
++COGNITO_APP_CLIENT_SECRET=
++COGNITO_DOMAIN=
++
++# Printed by deploy/02_s3.sh
++S3_BUCKET_NAME=
++
++# Public HTTPS URL of the app (your CloudFront URL), no trailing slash
++APP_BASE_URL=https://dxxxxxxxxxxxx.cloudfront.net
++COOKIE_SECURE=true
++
++# docker-compose.yml overrides this to redis://redis:6379.
++# For local `python main.py` use redis://localhost:6379
++REDIS_CLUSTER_ENDPOINT=redis://localhost:6379
+diff --git a/.gitignore b/.gitignore
+index a06891a..5e298b4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -66,9 +66,7 @@ dmypy.json
+ *.pydantic/
+ 
+ # Docker
+-*.dockerfile
+ docker-compose.override.yml
+-.dockerignore
+ 
+ # Local development
+ .env.local
+diff --git a/DEPLOYMENT.md b/DEPLOYMENT.md
+new file mode 100644
+index 0000000..a3754db
+--- /dev/null
++++ b/DEPLOYMENT.md
+@@ -0,0 +1,116 @@
++# Deploying to AWS (free-plan friendly)
++
++**Architecture used here** (chosen to stay cheap on a new AWS account's free credits):
++
++```
++Browser --HTTPS/WSS--> CloudFront (free *.cloudfront.net cert)
++                          --HTTP:80--> EC2 (Docker: FastAPI app + Redis)
++                                         |--> DynamoDB (4 tables)
++                                         |--> S3 (file uploads, presigned URLs)
++Cognito Hosted UI <-- OAuth2 login --> app
++```
++
++Why this and not ECS + ALB + ElastiCache (the design in README.md)? ALB, ElastiCache and Fargate/NAT are billed
++continuously and burn through free credits fast. One small EC2 instance running Redis in Docker gives the same app
++behaviour for a fraction of the cost. CloudFront provides HTTPS without buying a domain, which Cognito requires
++(callback URLs must be HTTPS except localhost) and which the app's `Secure` cookie needs.
++The ECS path (`buildspec.yml`) still works if you want it later; this guide doesn't cover it.
++
++> **Free plan notes (accounts created after 15 Jul 2025):** you get credits (up to $200) for 6 months. Eligible EC2
++> types include `t3.micro`, `t3.small`, `t4g.micro`, `t4g.small`. If the console blocks a service on the Free plan you can
++> upgrade to the Paid plan and your remaining credits still apply. Create an **AWS Budget** alert anyway.
++> **Delete everything** (Cleanup section) when finished.
++
++## 0. Prerequisites
++- AWS CLI v2 configured (`aws configure`) with an admin-ish user, or use **AWS CloudShell** (nothing to install).
++- Pick ONE region and use it everywhere: `export AWS_DEFAULT_REGION=us-east-1`
++- **Commit and push this updated repo to GitHub first** - the server clones it.
++
++## 1. Create DynamoDB tables and the S3 bucket
++```bash
++git clone https://github.com/VaibhavGoyal14/fastapi-chat-app.git && cd fastapi-chat-app/deploy
++./01_dynamodb.sh
++./02_s3.sh                    # prints S3_BUCKET_NAME=...  (CORS comes later)
++export S3_BUCKET_NAME=<the printed bucket name>
++```
++
++## 2. IAM role and EC2 instance
++```bash
++./03_iam_ec2_role.sh          # role: DynamoDB + S3 + SSM Session Manager (no keys stored on the server)
++sleep 15                      # let IAM propagate
++./04_launch_ec2.sh            # prints INSTANCE_ID and ORIGIN_DOMAIN (ec2-xx-xx.compute.amazonaws.com)
++```
++The script opens port 80 **only to CloudFront**, opens no SSH port, and sets IMDS hop-limit 2 (required so the app
++inside Docker can read the instance role's credentials - without it you get "Unable to locate credentials").
++
++## 3. CloudFront (gives you HTTPS)
++Console -> CloudFront -> **Create distribution**:
++
++| Setting | Value |
++|---|---|
++| Origin domain | the `ORIGIN_DOMAIN` printed above |
++| Protocol | **HTTP only**, port 80 |
++| Viewer protocol policy | Redirect HTTP to HTTPS |
++| Allowed HTTP methods | **GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE** (needed for login + WebSocket) |
++| Cache policy | **CachingDisabled** |
++| Origin request policy | **AllViewer** (forwards cookies, query string, WebSocket upgrade headers) |
++| WAF | Do not enable (extra cost) |
++
++Wait ~5 minutes for status "Deployed", then copy the domain and set:
++```bash
++export APP_BASE_URL=https://dxxxxxxxxxxxx.cloudfront.net     # no trailing slash
++```
++
++## 4. S3 CORS and Cognito (both need APP_BASE_URL)
++```bash
++./02_s3.sh                                                  # re-run: now applies CORS
++COGNITO_DOMAIN_PREFIX=mychat-yourname-123 ./05_cognito.sh   # unique, lowercase, no "aws"/"cognito" in it
++```
++The Cognito script prints four lines (`COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`, `COGNITO_APP_CLIENT_SECRET`,
++`COGNITO_DOMAIN`). Keep them for the next step.
++
++## 5. Start the app on the server
++Console -> EC2 -> select `chat-app` -> **Connect -> Session Manager** (wait ~2 min after launch for the bootstrap
++script to finish; check with `ls /var/log/chat-bootstrap.done`).
++```bash
++sudo -i
++cd /opt && git clone https://github.com/VaibhavGoyal14/fastapi-chat-app.git && cd fastapi-chat-app
++cp .env.example .env
++nano .env        # fill in every value; SECRET_KEY = output of: openssl rand -hex 32
++docker compose up -d --build
++docker compose logs -f app        # expect "Real AWS clients initialized" and "Redis connection successful"
++curl localhost/health             # {"status":"ok"}
++```
++
++## 6. Test
++1. Open `APP_BASE_URL` -> redirected to the Cognito login page -> **Sign up** (email verification code) -> you land on `/chat`.
++2. Sign up a second user in a private window.
++3. Each user opens `APP_BASE_URL/api/me` to read their `user_id`; enter the other's ID in "Start new chat".
++4. Send messages and a file under 2 MB. Free users are capped at 50 messages (set `is_premium` to `true` on the user's
++   item in the `WebSocketUsers` table to lift the cap).
++
++## Updating later
++Push to GitHub, then on the server: `cd /opt/fastapi-chat-app && ./deploy/update.sh`
++
++## Troubleshooting
++| Symptom | Cause / fix |
++|---|---|
++| `redirect_mismatch` on login | `APP_BASE_URL` in `.env` must exactly equal the Cognito callback origin (`https://...cloudfront.net`, no slash). |
++| Login loops back to `/login` | Cookies blocked: confirm `COOKIE_SECURE=true` and you are on the https URL, not the EC2 address. |
++| `Unable to locate credentials` | Instance was launched without the profile or hop limit 2. Use `04_launch_ec2.sh`. |
++| Upload fails in browser (CORS) | Re-run `02_s3.sh` with `APP_BASE_URL` set. |
++| 502/504 from CloudFront | App not running (`docker compose ps`), or SG missing the CloudFront prefix-list rule. |
++| WebSocket shows "Disconnected" | CloudFront behavior must allow all HTTP methods + AllViewer origin request policy. |
++| Container exits immediately | `SECRET_KEY` missing in `.env` (the app now refuses to start without it). |
++
++## Cleanup (stop all charges)
++Terminate the EC2 instance; disable then delete the CloudFront distribution; delete the Cognito user pool; empty and
++delete the S3 bucket; delete the 4 DynamoDB tables; delete IAM role/profile `chat-app-ec2-role` and the `chat-app-sg`
++security group.
++
++## Local development
++```bash
++cp .env.example .env     # set COOKIE_SECURE=false, leave APP_BASE_URL empty, add http://localhost:8000/authorize
++                         # to the Cognito callback URLs
++docker compose up --build   # then open http://localhost (port 80)
++```
+diff --git a/Dockerfile b/Dockerfile
+index f39fc84..f0d312f 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,27 +1,30 @@
+ FROM public.ecr.aws/docker/library/python:3.11-slim
+ 
+-# Set working directory
+ WORKDIR /app
+ 
+-# Set env variables to prevent python from writing .pyc files and buffering stdout
+-ENV PYTHONDONTWRITEBYTECODE=1
+-ENV PYTHONUNBUFFERED=1
++ENV PYTHONDONTWRITEBYTECODE=1 \
++    PYTHONUNBUFFERED=1
+ 
+-# Install system dependencies (gcc is often needed for building python libs)
+-RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
++# gcc kept as a safety net in case any dependency has to be built from source
++RUN apt-get update && apt-get install -y --no-install-recommends gcc \
++    && rm -rf /var/lib/apt/lists/*
+ 
+-# Copy requirements (Create a requirements.txt first if you haven't!)
+ COPY requirements.txt .
+-
+-# Install Python dependencies
+ RUN pip install --no-cache-dir -r requirements.txt
+ 
+-# Copy the rest of the application code
+ COPY . .
+ 
+-# Expose the port (FastAPI default)
++# Run as a non-root user
++RUN useradd --create-home appuser && chown -R appuser /app
++USER appuser
++
+ EXPOSE 8000
+ 
+-# Run the application
+-# We use 0.0.0.0 to allow external connections into the container
+-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+\ No newline at end of file
++HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
++  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status==200 else 1)"
++
++# --proxy-headers: trust X-Forwarded-* from CloudFront/ALB
++# --ws-ping-interval: keep WebSockets alive through proxies (idle timeouts)
++CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", \
++     "--proxy-headers", "--forwarded-allow-ips", "*", \
++     "--ws-ping-interval", "20", "--ws-ping-timeout", "20"]
+diff --git a/README.md b/README.md
+index 22db544..d9330f0 100644
+--- a/README.md
++++ b/README.md
+@@ -37,6 +37,8 @@ This application leverages the full power of the AWS ecosystem. Here is how each
+ 
+ * **CI/CD Pipeline**: Fully automated deployments using AWS CodeBuild and S3, triggered by GitHub commits.
+ 
++> **Deploying to AWS?** See [DEPLOYMENT.md](DEPLOYMENT.md).
++
+ ## Table of Contents
+ - [Overview](#-overview)
+ - [Key Features](#-key-features)
+diff --git a/aws_services.py b/aws_services.py
+index a529abc..d39d59c 100644
+--- a/aws_services.py
++++ b/aws_services.py
+@@ -310,7 +310,7 @@ async def get_chat_history(chat_id: str, limit: int = 20) -> List[Dict]:
+         print(f"Error fetching history: {e}")
+         return []
+ 
+-async def check_user_exists(user_id: str) -> bool:
++async def check_user_exists(user_id: str):
+     """Checks if a user exists in the WebSocketUsers table."""
+     try:
+         response = await dynamodb_client.get_item(
+@@ -324,7 +324,7 @@ async def check_user_exists(user_id: str) -> bool:
+         return (exists, user)
+     except Exception as e:
+         print(f"Error checking user existence: {e}")
+-        return False
++        return (False, None)
+     
+ async def add_chat_to_user_list(user_id: str, chat_id: str):
+     """
+diff --git a/config.py b/config.py
+index fa3b668..731f646 100644
+--- a/config.py
++++ b/config.py
+@@ -7,7 +7,18 @@ import os
+ MAX_FREE_MESSAGES = 50
+ MAX_FREE_FILE_SIZE_MB = 2
+ MAX_FREE_FILE_SIZE_BYTES = MAX_FREE_FILE_SIZE_MB * 1024 * 1024
+-SECRET_KEY=os.environ.get("SECRET_KEY")
++SECRET_KEY = os.environ.get("SECRET_KEY")
++if not SECRET_KEY:
++    raise RuntimeError("SECRET_KEY environment variable is required (generate one with: openssl rand -hex 32)")
++
++# --- Public URL / cookie settings ---
++# APP_BASE_URL is the public https URL users open, e.g. https://d1234abcd.cloudfront.net
++# (no trailing slash). It is used to build the Cognito redirect URI so it is always
++# correct behind CloudFront/ALB. Leave empty for local dev (falls back to request URL).
++APP_BASE_URL = os.environ.get("APP_BASE_URL", "").rstrip("/")
++# Must be true in production (HTTPS). Set COOKIE_SECURE=false ONLY for http://localhost.
++COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true").lower() == "true"
++COOKIE_SAMESITE = "none" if COOKIE_SECURE else "lax"
+ 
+ # --- AWS Service Names ---
+ DYNAMODB_WEBSOCKETS_USERS_TABLE = 'WebSocketUsers'
+@@ -32,4 +43,4 @@ COGNITO_JWKS_URL = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{COGNITO
+ COGNITO_SIGNED_TOKEN = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{COGNITO_USER_POOL_ID}/.well-known/jwks.json"
+ 
+ # REDIS CONFIG
+-REDIS_CLUSTER_ENDPOINT = os.environ.get("REDIS_CLUSTER_ENDPOINT", "localhost:6379")
+\ No newline at end of file
++REDIS_CLUSTER_ENDPOINT = os.environ.get("REDIS_CLUSTER_ENDPOINT", "redis://localhost:6379")
+\ No newline at end of file
+diff --git a/deploy/01_dynamodb.sh b/deploy/01_dynamodb.sh
+new file mode 100755
+index 0000000..122ed04
+--- /dev/null
++++ b/deploy/01_dynamodb.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++# Creates the 4 DynamoDB tables (on-demand billing) + TTL on UserSessions. Safe to re-run.
++set -euo pipefail
++export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
++
++make_table () {   # name, then create-table args
++  local name="$1"; shift
++  if aws dynamodb describe-table --table-name "$name" >/dev/null 2>&1; then
++    echo "exists:  $name"
++  else
++    aws dynamodb create-table --table-name "$name" --billing-mode PAY_PER_REQUEST "$@" >/dev/null
++    aws dynamodb wait table-exists --table-name "$name"
++    echo "created: $name"
++  fi
++}
++
++make_table WebSocketUsers \
++  --attribute-definitions AttributeName=user_id,AttributeType=S \
++  --key-schema AttributeName=user_id,KeyType=HASH
++
++make_table ChatSessions \
++  --attribute-definitions AttributeName=chat_id,AttributeType=S \
++  --key-schema AttributeName=chat_id,KeyType=HASH
++
++make_table ChatMessages \
++  --attribute-definitions AttributeName=chat_id,AttributeType=S AttributeName=timestamp,AttributeType=S \
++  --key-schema AttributeName=chat_id,KeyType=HASH AttributeName=timestamp,KeyType=RANGE
++
++make_table UserSessions \
++  --attribute-definitions AttributeName=session_id,AttributeType=S \
++  --key-schema AttributeName=session_id,KeyType=HASH
++
++aws dynamodb update-time-to-live --table-name UserSessions \
++  --time-to-live-specification "Enabled=true,AttributeName=ttl" >/dev/null 2>&1 || true
++echo "TTL enabled on UserSessions (attribute: ttl)"
+diff --git a/deploy/02_s3.sh b/deploy/02_s3.sh
+new file mode 100755
+index 0000000..c23240b
+--- /dev/null
++++ b/deploy/02_s3.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Creates the private S3 bucket for chat file uploads + CORS for browser PUT/GET.
++# Run once now (bucket only), and AGAIN after CloudFront exists to set CORS:
++#   ./02_s3.sh
++#   APP_BASE_URL=https://dxxxx.cloudfront.net ./02_s3.sh
++set -euo pipefail
++export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
++APP_BASE_URL="${APP_BASE_URL:-}"
++ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
++BUCKET="${S3_BUCKET_NAME:-chat-app-files-${ACCOUNT_ID}-${AWS_DEFAULT_REGION}}"
++
++if ! aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
++  if [ "$AWS_DEFAULT_REGION" = "us-east-1" ]; then
++    aws s3api create-bucket --bucket "$BUCKET" >/dev/null
++  else
++    aws s3api create-bucket --bucket "$BUCKET" \
++      --create-bucket-configuration LocationConstraint="$AWS_DEFAULT_REGION" >/dev/null
++  fi
++fi
++
++aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
++  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
++
++if [ -n "$APP_BASE_URL" ]; then
++aws s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration "{
++  \"CORSRules\": [{
++    \"AllowedOrigins\": [\"${APP_BASE_URL}\"],
++    \"AllowedMethods\": [\"GET\", \"PUT\", \"HEAD\"],
++    \"AllowedHeaders\": [\"*\"],
++    \"ExposeHeaders\": [\"ETag\"],
++    \"MaxAgeSeconds\": 3000
++  }]
++}"
++  echo "CORS set for $APP_BASE_URL"
++else
++  echo "APP_BASE_URL not set -> CORS skipped (re-run after CloudFront is created)"
++fi
++echo
++echo "S3_BUCKET_NAME=$BUCKET     <-- put this in .env"
+diff --git a/deploy/03_iam_ec2_role.sh b/deploy/03_iam_ec2_role.sh
+new file mode 100755
+index 0000000..3034ea1
+--- /dev/null
++++ b/deploy/03_iam_ec2_role.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++# Creates the EC2 instance role + profile: app permissions (DynamoDB/S3) + SSM Session Manager (no SSH needed).
++# Usage: S3_BUCKET_NAME=<bucket> ./04_iam_ec2_role.sh
++set -euo pipefail
++export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
++: "${S3_BUCKET_NAME:?Set S3_BUCKET_NAME}"
++ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
++ROLE=chat-app-ec2-role
++HERE="$(cd "$(dirname "$0")" && pwd)"
++
++aws iam create-role --role-name "$ROLE" --assume-role-policy-document "file://$HERE/ec2-trust-policy.json" >/dev/null 2>&1 || echo "role exists"
++
++sed -e "s/__REGION__/${AWS_DEFAULT_REGION}/g" -e "s/__ACCOUNT_ID__/${ACCOUNT_ID}/g" -e "s/__BUCKET__/${S3_BUCKET_NAME}/g" \
++  "$HERE/app-policy.json" > /tmp/app-policy.json
++aws iam put-role-policy --role-name "$ROLE" --policy-name chat-app-access --policy-document file:///tmp/app-policy.json
++aws iam attach-role-policy --role-name "$ROLE" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
++
++aws iam create-instance-profile --instance-profile-name "$ROLE" >/dev/null 2>&1 || echo "profile exists"
++aws iam add-role-to-instance-profile --instance-profile-name "$ROLE" --role-name "$ROLE" >/dev/null 2>&1 || true
++echo "Instance profile ready: $ROLE"
+diff --git a/deploy/04_launch_ec2.sh b/deploy/04_launch_ec2.sh
+new file mode 100755
+index 0000000..ede24a3
+--- /dev/null
++++ b/deploy/04_launch_ec2.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++# Launches the EC2 instance (Amazon Linux 2023) in the default VPC.
++# - Port 80 open ONLY to CloudFront (managed prefix list); no SSH port (use SSM Session Manager).
++# - IMDS hop limit 2 so the app *inside Docker* can use the instance role credentials.
++# Usage: ./05_launch_ec2.sh            (INSTANCE_TYPE defaults to t3.small - free-tier eligible on new accounts)
++set -euo pipefail
++export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
++INSTANCE_TYPE="${INSTANCE_TYPE:-t3.small}"
++HERE="$(cd "$(dirname "$0")" && pwd)"
++
++VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
++
++SG_ID=$(aws ec2 describe-security-groups --filters Name=group-name,Values=chat-app-sg Name=vpc-id,Values="$VPC_ID" \
++        --query 'SecurityGroups[0].GroupId' --output text)
++if [ "$SG_ID" = "None" ]; then
++  SG_ID=$(aws ec2 create-security-group --group-name chat-app-sg --description "chat app - HTTP from CloudFront only" \
++          --vpc-id "$VPC_ID" --query GroupId --output text)
++  PL_ID=$(aws ec2 describe-managed-prefix-lists \
++          --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing \
++          --query 'PrefixLists[0].PrefixListId' --output text)
++  aws ec2 authorize-security-group-ingress --group-id "$SG_ID" \
++    --ip-permissions "IpProtocol=tcp,FromPort=80,ToPort=80,PrefixListIds=[{PrefixListId=$PL_ID}]" >/dev/null
++fi
++
++AMI_ID=$(aws ssm get-parameter \
++  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
++  --query Parameter.Value --output text)
++
++INSTANCE_ID=$(aws ec2 run-instances \
++  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
++  --iam-instance-profile Name=chat-app-ec2-role \
++  --security-group-ids "$SG_ID" \
++  --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled" \
++  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3}' \
++  --user-data "file://$HERE/ec2_bootstrap.sh" \
++  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=chat-app}]' \
++  --query 'Instances[0].InstanceId' --output text)
++
++aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
++DNS=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].PublicDnsName' --output text)
++echo
++echo "INSTANCE_ID=$INSTANCE_ID"
++echo "ORIGIN_DOMAIN (use as CloudFront origin) = $DNS"
+diff --git a/deploy/05_cognito.sh b/deploy/05_cognito.sh
+new file mode 100755
+index 0000000..31e69c3
+--- /dev/null
++++ b/deploy/05_cognito.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Creates the Cognito User Pool, hosted-UI domain and app client (with secret).
++# Usage: APP_BASE_URL=https://dxxxx.cloudfront.net COGNITO_DOMAIN_PREFIX=mychat-abc123 ./03_cognito.sh
++# COGNITO_DOMAIN_PREFIX must be globally unique, lowercase letters/digits/hyphens, and must not contain "aws" or "cognito".
++set -euo pipefail
++export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
++: "${APP_BASE_URL:?Set APP_BASE_URL to your CloudFront https URL}"
++: "${COGNITO_DOMAIN_PREFIX:?Set a unique COGNITO_DOMAIN_PREFIX}"
++
++POOL_ID=$(aws cognito-idp create-user-pool \
++  --pool-name chat-app-users \
++  --username-attributes email \
++  --auto-verified-attributes email \
++  --query 'UserPool.Id' --output text)
++
++aws cognito-idp create-user-pool-domain --domain "$COGNITO_DOMAIN_PREFIX" --user-pool-id "$POOL_ID" >/dev/null
++
++CLIENT_JSON=$(aws cognito-idp create-user-pool-client \
++  --user-pool-id "$POOL_ID" \
++  --client-name chat-app-web \
++  --generate-secret \
++  --allowed-o-auth-flows code \
++  --allowed-o-auth-flows-user-pool-client \
++  --allowed-o-auth-scopes openid email phone \
++  --callback-urls "${APP_BASE_URL}/authorize" \
++  --logout-urls "${APP_BASE_URL}/login" \
++  --supported-identity-providers COGNITO \
++  --explicit-auth-flows ALLOW_REFRESH_TOKEN_AUTH \
++  --query 'UserPoolClient.{id:ClientId,secret:ClientSecret}' --output json)
++
++CLIENT_ID=$(echo "$CLIENT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
++CLIENT_SECRET=$(echo "$CLIENT_JSON" | python3 -c "import sys,json;print(json.load(sys.stdin)['secret'])")
++
++echo
++echo "Put these in .env on the server:"
++echo "COGNITO_USER_POOL_ID=$POOL_ID"
++echo "COGNITO_APP_CLIENT_ID=$CLIENT_ID"
++echo "COGNITO_APP_CLIENT_SECRET=$CLIENT_SECRET"
++echo "COGNITO_DOMAIN=https://${COGNITO_DOMAIN_PREFIX}.auth.${AWS_DEFAULT_REGION}.amazoncognito.com"
+diff --git a/deploy/app-policy.json b/deploy/app-policy.json
+new file mode 100644
+index 0000000..1f544a4
+--- /dev/null
++++ b/deploy/app-policy.json
+@@ -0,0 +1,22 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [
++    {
++      "Sid": "ChatTables",
++      "Effect": "Allow",
++      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:BatchGetItem"],
++      "Resource": [
++        "arn:aws:dynamodb:__REGION__:__ACCOUNT_ID__:table/WebSocketUsers",
++        "arn:aws:dynamodb:__REGION__:__ACCOUNT_ID__:table/ChatSessions",
++        "arn:aws:dynamodb:__REGION__:__ACCOUNT_ID__:table/ChatMessages",
++        "arn:aws:dynamodb:__REGION__:__ACCOUNT_ID__:table/UserSessions"
++      ]
++    },
++    {
++      "Sid": "ChatFiles",
++      "Effect": "Allow",
++      "Action": ["s3:PutObject", "s3:GetObject"],
++      "Resource": "arn:aws:s3:::__BUCKET__/uploads/*"
++    }
++  ]
++}
+diff --git a/deploy/ec2-trust-policy.json b/deploy/ec2-trust-policy.json
+new file mode 100644
+index 0000000..2c7fea7
+--- /dev/null
++++ b/deploy/ec2-trust-policy.json
+@@ -0,0 +1,8 @@
++{
++  "Version": "2012-10-17",
++  "Statement": [{
++    "Effect": "Allow",
++    "Principal": { "Service": "ec2.amazonaws.com" },
++    "Action": "sts:AssumeRole"
++  }]
++}
+diff --git a/deploy/ec2_bootstrap.sh b/deploy/ec2_bootstrap.sh
+new file mode 100755
+index 0000000..cd34f1a
+--- /dev/null
++++ b/deploy/ec2_bootstrap.sh
+@@ -0,0 +1,13 @@
++#!/bin/bash
++# EC2 user-data: installs Docker, Compose plugin and git on Amazon Linux 2023.
++set -euxo pipefail
++dnf install -y docker git
++systemctl enable --now docker
++usermod -aG docker ec2-user || true
++
++ARCH=$(uname -m)   # x86_64 or aarch64
++mkdir -p /usr/local/lib/docker/cli-plugins
++curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${ARCH}" \
++  -o /usr/local/lib/docker/cli-plugins/docker-compose
++chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
++echo "bootstrap done" > /var/log/chat-bootstrap.done
+diff --git a/deploy/update.sh b/deploy/update.sh
+new file mode 100755
+index 0000000..2c8448e
+--- /dev/null
++++ b/deploy/update.sh
+@@ -0,0 +1,6 @@
++#!/usr/bin/env bash
++# Run ON the EC2 instance, inside the repo folder, to roll out new code.
++set -euo pipefail
++git pull
++sudo docker compose up -d --build
++sudo docker image prune -f
+diff --git a/docker-compose.yml b/docker-compose.yml
+new file mode 100644
+index 0000000..f36feb4
+--- /dev/null
++++ b/docker-compose.yml
+@@ -0,0 +1,19 @@
++# Runs the chat app + a local Redis (for cross-process WebSocket pub/sub).
++# On EC2:  docker compose up -d --build
++# Port 80 on the host -> 8000 in the container (CloudFront origin talks HTTP on port 80).
++services:
++  app:
++    build: .
++    env_file: .env
++    environment:
++      REDIS_CLUSTER_ENDPOINT: redis://redis:6379
++    ports:
++      - "80:8000"
++    depends_on:
++      - redis
++    restart: unless-stopped
++
++  redis:
++    image: redis:7-alpine
++    command: ["redis-server", "--save", "", "--appendonly", "no"]   # pub/sub only, nothing to persist
++    restart: unless-stopped
+diff --git a/main.py b/main.py
+index f306bce..2f008c1 100644
+--- a/main.py
++++ b/main.py
+@@ -67,7 +67,7 @@ async def lifespan(app: FastAPI):
+ # Initialize FastAPI app with the lifespan manager
+ app = FastAPI(title="WebSocket API with Cognito & AWS", lifespan = lifespan)
+ 
+-app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY)
++app.add_middleware(SessionMiddleware, secret_key=config.SECRET_KEY, https_only=config.COOKIE_SECURE, same_site="lax")
+ 
+ oauth = OAuth()
+ oauth.register(
+@@ -89,7 +89,7 @@ async def login(request: Request):
+     Authlib generates a 'state' string and saves it in the SessionMiddleware cookie.
+     """
+     # Redirect to cognito user pool login page.
+-    redirect_uri = request.url_for('authorize')
++    redirect_uri = f"{config.APP_BASE_URL}/authorize" if config.APP_BASE_URL else str(request.url_for('authorize'))
+     return await oauth.cognito.authorize_redirect(request, redirect_uri)
+ 
+ @app.get('/')
+@@ -128,8 +128,8 @@ async def authorize(request: Request):
+             value=str(session_id),
+             httponly=True,             # Prevents JavaScript from reading it (security)
+             max_age=3600,              # Expires in 1 hour (matches Cognito default)
+-            samesite="None",
+-            secure=True # False when testing on localhost
++            samesite=config.COOKIE_SAMESITE,
++            secure=config.COOKIE_SECURE # set COOKIE_SECURE=false in .env for localhost
+         )
+         # Clean up old cookies if they exist
+         response.delete_cookie("access_token")
+diff --git a/requirements.txt b/requirements.txt
+index bd009c9..cb76cc1 100644
+Binary files a/requirements.txt and b/requirements.txt differ
